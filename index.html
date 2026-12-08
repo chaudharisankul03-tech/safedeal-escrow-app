@@ -1,0 +1,1224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SafeDeal — Escrow & Dual-OTP Delivery App</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #f1f5f9;
+      color: #0f172a;
+    }
+    .otp-input {
+      letter-spacing: 0.35em;
+      font-variant-numeric: tabular-nums;
+    }
+    .toast-enter {
+      animation: slideDown 0.25s ease-out forwards;
+    }
+    @keyframes slideDown {
+      from { opacity: 0; transform: translate(-50%, -16px); }
+      to { opacity: 1; transform: translate(-50%, 0); }
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased">
+  <!-- Demo SMS / Notification Toast Container -->
+  <div id="toast-container" class="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md space-y-2 pointer-events-none"></div>
+
+  <!-- Main App Shell -->
+  <div id="app" class="min-h-screen flex flex-col"></div>
+
+  <script>
+    // --- State Management ---
+    const STORAGE_KEY = 'safedeal_escrow_state_v1';
+
+    function calculateFees(amount, deposit = 500) {
+      const amt = Math.max(0, Number(amount) || 0);
+      const secDeposit = Math.max(500, Number(deposit) || 500);
+      const receiverCompensation = Math.round(secDeposit * 0.7);
+      const platformPenaltyShare = secDeposit - receiverCompensation;
+      if (amt === 0) {
+        return { rateLabel: '0%', senderFee: 0, receiverFee: 0, totalFee: 0, receiverPayable: 0, senderReceivable: 0, securityDeposit: secDeposit, receiverCompensation, platformPenaltyShare };
+      }
+      let rate = 0.0075;
+      let rateLabel = '0.75%';
+      let minFee = 0;
+
+      if (amt <= 1000) {
+        rate = 0.015;
+        rateLabel = '1.5%';
+        minFee = 10;
+      } else if (amt <= 10000) {
+        rate = 0.01;
+        rateLabel = '1.0%';
+        minFee = 15;
+      }
+
+      const senderFee = Math.max(minFee, Math.round(amt * rate));
+      const receiverFee = Math.max(minFee, Math.round(amt * rate));
+      return {
+        rateLabel,
+        senderFee,
+        receiverFee,
+        totalFee: senderFee + receiverFee,
+        receiverPayable: amt + receiverFee,
+        senderReceivable: Math.max(0, amt - senderFee),
+        securityDeposit: secDeposit,
+        receiverCompensation,
+        platformPenaltyShare
+      };
+    }
+
+    function formatINR(num) {
+      return '₹' + Number(num || 0).toLocaleString('en-IN');
+    }
+
+    function generateOTP() {
+      return String(Math.floor(100000 + Math.random() * 900000));
+    }
+
+    const DEFAULT_DEALS = [
+      {
+        id: 'DEAL-1042',
+        title: 'iPhone 14 Pro (256GB) Courier',
+        amount: 45000,
+        securityDeposit: 1000,
+        senderDepositPaid: false,
+        senderMobile: '9876543210',
+        receiverMobile: '9123456789',
+        status: 'ESCROW_LOCKED',
+        senderOtp: null,
+        senderOtpVerified: false,
+        receiverOtp: null,
+        receiverOtpVerified: false,
+        fraudReason: '',
+        createdAt: 'Today, 10:15 AM'
+      },
+      {
+        id: 'DEAL-1041',
+        title: 'Logo & App UI Design Package',
+        amount: 5000,
+        securityDeposit: 500,
+        senderDepositPaid: false,
+        senderMobile: '9123456789',
+        receiverMobile: '9988776655',
+        status: 'AWAITING_PAYMENT',
+        senderOtp: null,
+        senderOtpVerified: false,
+        receiverOtp: null,
+        receiverOtpVerified: false,
+        fraudReason: '',
+        createdAt: 'Today, 09:40 AM'
+      }
+    ];
+
+    let state = {
+      isAuthenticated: false,
+      userMobile: '',
+      loginStep: 'PHONE',
+      pendingLoginMobile: '',
+      pendingLoginOtp: null,
+      activeTab: 'deals',
+      selectedDealId: null,
+      simulatorRole: 'AUTO',
+      deals: JSON.parse(JSON.stringify(DEFAULT_DEALS)),
+      newDealForm: {
+        title: '',
+        amount: '2500',
+        securityDeposit: '500',
+        myRole: 'SENDER',
+        senderMobile: '',
+        senderOtpSent: null,
+        senderVerified: false,
+        receiverMobile: '',
+        receiverOtpSent: null,
+        receiverVerified: false
+      }
+    };
+
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && Array.isArray(parsed.deals)) {
+          state.isAuthenticated = Boolean(parsed.isAuthenticated);
+          state.userMobile = parsed.userMobile || '';
+          state.deals = parsed.deals;
+        }
+      }
+    } catch (e) {
+      // Ignore storage errors
+    }
+
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          isAuthenticated: state.isAuthenticated,
+          userMobile: state.userMobile,
+          deals: state.deals
+        }));
+      } catch (e) {
+        // Ignore storage errors
+      }
+    }
+
+    // --- Toast Notification System ---
+    function showToast(title, message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+
+      const colors = {
+        info: 'bg-slate-900 text-white border-slate-700',
+        success: 'bg-emerald-700 text-white border-emerald-500',
+        warning: 'bg-amber-600 text-white border-amber-400',
+        error: 'bg-rose-600 text-white border-rose-400',
+        sms: 'bg-indigo-700 text-white border-indigo-400'
+      };
+
+      const toast = document.createElement('div');
+      toast.className = `toast-enter pointer-events-auto rounded-xl border px-4 py-3 shadow-xl flex items-start justify-between gap-3 ${colors[type] || colors.info}`;
+      toast.innerHTML = `
+        <div class="text-sm leading-snug">
+          <div class="font-semibold">${escapeHTML(title)}</div>
+          <div class="text-xs opacity-90 mt-0.5">${escapeHTML(message)}</div>
+        </div>
+        <button type="button" class="text-xs opacity-75 hover:opacity-100 font-bold px-1" onclick="this.parentElement.remove()">✕</button>
+      `;
+      container.appendChild(toast);
+
+      setTimeout(() => {
+        if (toast.parentElement) toast.remove();
+      }, 6500);
+    }
+
+    function escapeHTML(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    // --- Auth Actions ---
+    function handleSendLoginOtp(e) {
+      e.preventDefault();
+      const input = document.getElementById('login-phone');
+      const raw = (input ? input.value : '').replace(/\D/g, '');
+      if (raw.length !== 10) {
+        showToast('Invalid Mobile Number', 'Please enter a valid 10-digit mobile number.', 'error');
+        return;
+      }
+      const otp = generateOTP();
+      state.pendingLoginMobile = raw;
+      state.pendingLoginOtp = otp;
+      state.loginStep = 'OTP';
+      render();
+      showToast('Demo SMS Received', `Your SafeDeal login OTP for +91 ${raw} is: ${otp}`, 'sms');
+    }
+
+    function handleVerifyLoginOtp(e) {
+      e.preventDefault();
+      const input = document.getElementById('login-otp');
+      const entered = (input ? input.value : '').trim();
+      if (entered !== state.pendingLoginOtp) {
+        showToast('Wrong OTP', 'Entered OTP does not match. Check the Demo SMS banner above.', 'error');
+        return;
+      }
+      state.isAuthenticated = true;
+      state.userMobile = state.pendingLoginMobile;
+      state.loginStep = 'PHONE';
+      state.pendingLoginOtp = null;
+      syncNewDealRoleDefaults('SENDER');
+      saveState();
+      render();
+      showToast('Mobile Verified!', `Logged in as +91 ${state.userMobile}`, 'success');
+    }
+
+    function handleResendLoginOtp() {
+      const otp = generateOTP();
+      state.pendingLoginOtp = otp;
+      render();
+      showToast('Demo SMS Resent', `New SafeDeal login OTP is: ${otp}`, 'sms');
+    }
+
+    function handleLogout() {
+      state.isAuthenticated = false;
+      state.userMobile = '';
+      state.loginStep = 'PHONE';
+      state.pendingLoginMobile = '';
+      state.pendingLoginOtp = null;
+      state.selectedDealId = null;
+      saveState();
+      render();
+    }
+
+    // --- Deal Actions ---
+    function syncNewDealRoleDefaults(role) {
+      state.newDealForm.myRole = role;
+      if (role === 'SENDER') {
+        state.newDealForm.senderMobile = state.userMobile;
+        state.newDealForm.senderVerified = Boolean(state.userMobile);
+        state.newDealForm.senderOtpSent = null;
+        if (state.newDealForm.receiverMobile === state.userMobile) {
+          state.newDealForm.receiverMobile = '';
+          state.newDealForm.receiverVerified = false;
+          state.newDealForm.receiverOtpSent = null;
+        }
+      } else {
+        state.newDealForm.receiverMobile = state.userMobile;
+        state.newDealForm.receiverVerified = Boolean(state.userMobile);
+        state.newDealForm.receiverOtpSent = null;
+        if (state.newDealForm.senderMobile === state.userMobile) {
+          state.newDealForm.senderMobile = '';
+          state.newDealForm.senderVerified = false;
+          state.newDealForm.senderOtpSent = null;
+        }
+      }
+    }
+
+    function handleNewDealMobileInput(side, value) {
+      const cleaned = value.replace(/\D/g, '').slice(0, 10);
+      if (side === 'SENDER') {
+        state.newDealForm.senderMobile = cleaned;
+        state.newDealForm.senderVerified = (cleaned === state.userMobile && state.userMobile.length === 10);
+        state.newDealForm.senderOtpSent = null;
+      } else {
+        state.newDealForm.receiverMobile = cleaned;
+        state.newDealForm.receiverVerified = (cleaned === state.userMobile && state.userMobile.length === 10);
+        state.newDealForm.receiverOtpSent = null;
+      }
+    }
+
+    function handleSendPartyOtp(side) {
+      const mobile = side === 'SENDER' ? state.newDealForm.senderMobile : state.newDealForm.receiverMobile;
+      if (!mobile || mobile.length !== 10) {
+        showToast('Invalid Mobile Number', `Enter a valid 10-digit ${side === 'SENDER' ? 'Sender' : 'Receiver'} mobile number first.`, 'error');
+        return;
+      }
+      const otp = generateOTP();
+      if (side === 'SENDER') {
+        state.newDealForm.senderOtpSent = otp;
+      } else {
+        state.newDealForm.receiverOtpSent = otp;
+      }
+      render();
+      showToast(
+        `${side === 'SENDER' ? 'Sender' : 'Receiver'} Mobile OTP (Demo SMS)`,
+        `OTP sent to +91 ${mobile}: ${otp}`,
+        'sms'
+      );
+    }
+
+    function handleVerifyPartyOtp(side) {
+      const input = document.getElementById(`new-deal-${side.toLowerCase()}-otp`);
+      const entered = (input ? input.value : '').trim();
+      const expected = side === 'SENDER' ? state.newDealForm.senderOtpSent : state.newDealForm.receiverOtpSent;
+      if (!expected || entered !== expected) {
+        showToast('Wrong OTP', `Entered OTP for ${side === 'SENDER' ? 'Sender' : 'Receiver'} does not match.`, 'error');
+        return;
+      }
+      if (side === 'SENDER') {
+        state.newDealForm.senderVerified = true;
+      } else {
+        state.newDealForm.receiverVerified = true;
+      }
+      render();
+      showToast(`${side === 'SENDER' ? 'Sender' : 'Receiver'} Verified!`, 'Mobile number verified via OTP.', 'success');
+    }
+
+    function handleCreateDeal(e) {
+      e.preventDefault();
+      const title = document.getElementById('deal-title').value.trim();
+      const amount = Number(document.getElementById('deal-amount').value);
+      const depositEl = document.getElementById('deal-deposit');
+      const securityDeposit = Number(depositEl ? depositEl.value : 500);
+      const senderMobile = state.newDealForm.senderMobile.replace(/\D/g, '');
+      const receiverMobile = state.newDealForm.receiverMobile.replace(/\D/g, '');
+
+      if (!title) {
+        showToast('Missing Title', 'Enter what is being sent (e.g. Laptop, Parcel, Service).', 'error');
+        return;
+      }
+      if (!amount || amount < 50) {
+        showToast('Invalid Amount', 'Minimum deal amount is ₹50.', 'error');
+        return;
+      }
+      if (!securityDeposit || securityDeposit < 500) {
+        showToast('Minimum ₹500 Deposit Required', 'Sender security deposit must be at least ₹500.', 'error');
+        return;
+      }
+      if (senderMobile.length !== 10 || !state.newDealForm.senderVerified) {
+        showToast('Verify Sender Mobile', 'Please enter Sender mobile number and verify it with OTP.', 'error');
+        return;
+      }
+      if (receiverMobile.length !== 10 || !state.newDealForm.receiverVerified) {
+        showToast('Verify Receiver Mobile', 'Please enter Receiver mobile number and verify it with OTP.', 'error');
+        return;
+      }
+
+      const id = 'DEAL-' + Math.floor(1043 + Math.random() * 900);
+      const newDeal = {
+        id,
+        title,
+        amount,
+        securityDeposit,
+        senderDepositPaid: false,
+        senderMobile,
+        receiverMobile,
+        status: 'AWAITING_PAYMENT',
+        senderOtp: null,
+        senderOtpVerified: false,
+        receiverOtp: null,
+        receiverOtpVerified: false,
+        fraudReason: '',
+        createdAt: 'Just now'
+      };
+
+      state.deals.unshift(newDeal);
+      state.newDealForm = {
+        title: '',
+        amount: '2500',
+        securityDeposit: '500',
+        myRole: 'SENDER',
+        senderMobile: state.userMobile,
+        senderOtpSent: null,
+        senderVerified: Boolean(state.userMobile),
+        receiverMobile: '',
+        receiverOtpSent: null,
+        receiverVerified: false
+      };
+      state.activeTab = 'deals';
+      state.selectedDealId = id;
+      saveState();
+      render();
+      showToast('Deal Created', `${id} created! Receiver must pay upfront into Escrow first.`, 'success');
+    }
+
+    function handleReceiverPayEscrow(dealId) {
+      const deal = state.deals.find(d => d.id === dealId);
+      if (!deal) return;
+      const fees = calculateFees(deal.amount, deal.securityDeposit);
+      deal.status = 'ESCROW_LOCKED';
+      saveState();
+      render();
+      showToast(
+        'Payment Secured in Escrow',
+        `${formatINR(fees.receiverPayable)} (incl. ${formatINR(fees.receiverFee)} fee) is locked safely. Sender can now verify dispatch OTP.`,
+        'success'
+      );
+    }
+
+    function handleSendSenderOtp(dealId) {
+      const deal = state.deals.find(d => d.id === dealId);
+      if (!deal) return;
+      const otp = generateOTP();
+      deal.senderOtp = otp;
+      saveState();
+      render();
+      showToast('Sender Dispatch OTP (Demo SMS)', `OTP sent to Sender (+91 ${deal.senderMobile}): ${otp}`, 'sms');
+    }
+
+    function handleVerifySenderOtp(dealId) {
+      const deal = state.deals.find(d => d.id === dealId);
+      if (!deal) return;
+      const inputEl = document.getElementById(`sender-otp-${dealId}`);
+      const entered = (inputEl ? inputEl.value : '').trim();
+      if (!deal.senderOtp || entered !== deal.senderOtp) {
+        showToast('Invalid Sender OTP', 'Please generate and enter the exact 6-digit Sender OTP.', 'error');
+        return;
+      }
+      deal.senderOtpVerified = true;
+      deal.status = 'IN_TRANSIT';
+      saveState();
+      render();
+      showToast('Dispatch Verified!', 'Sender OTP verified. Item is now In Transit to Receiver.', 'success');
+    }
+
+    function handleSendReceiverOtp(dealId) {
+      const deal = state.deals.find(d => d.id === dealId);
+      if (!deal) return;
+      const otp = generateOTP();
+      deal.receiverOtp = otp;
+      saveState();
+      render();
+      showToast('Receiver Delivery OTP (Demo SMS)', `OTP sent to Receiver (+91 ${deal.receiverMobile}): ${otp}`, 'sms');
+    }
+
+    function handleVerifyReceiverOtp(dealId) {
+      const deal = state.deals.find(d => d.id === dealId);
+      if (!deal) return;
+      const inputEl = document.getElementById(`receiver-otp-${dealId}`);
+      const entered = (inputEl ? inputEl.value : '').trim();
+      if (!deal.receiverOtp || entered !== deal.receiverOtp) {
+        showToast('Invalid Receiver OTP', 'Please generate and enter the exact 6-digit Receiver OTP.', 'error');
+        return;
+      }
+      deal.receiverOtpVerified = true;
+      deal.status = 'COMPLETED';
+      const fees = calculateFees(deal.amount, deal.securityDeposit);
+      saveState();
+      render();
+      showToast(
+        'Both Verified — Deal Completed!',
+        `${formatINR(fees.senderReceivable)} + ${formatINR(fees.securityDeposit)} deposit released to Sender. Platform fee: ${formatINR(fees.totalFee)}.`,
+        'success'
+      );
+    }
+
+    function handleSenderPayDeposit(dealId) {
+      const deal = state.deals.find(d => d.id === dealId);
+      if (!deal) return;
+      const fees = calculateFees(deal.amount, deal.securityDeposit);
+      deal.senderDepositPaid = true;
+      saveState();
+      render();
+      showToast(
+        'Sender Security Deposit Locked',
+        `${formatINR(fees.securityDeposit)} security deposit locked in Escrow. Sender can now generate Dispatch OTP.`,
+        'success'
+      );
+    }
+
+    function handleReportFraud(dealId) {
+      const deal = state.deals.find(d => d.id === dealId);
+      if (!deal) return;
+      if (!deal.senderDepositPaid) {
+        showToast('No Deposit Yet', 'Sender has not locked their security deposit yet.', 'warning');
+        return;
+      }
+      const reasonEl = document.getElementById(`fraud-reason-${dealId}`);
+      const reason = reasonEl ? reasonEl.value : 'Wrong / Fake Item or Non-Delivery';
+      const fees = calculateFees(deal.amount, deal.securityDeposit);
+      deal.status = 'FRAUD_PENALTY';
+      deal.fraudReason = reason;
+      saveState();
+      render();
+      showToast(
+        'Fraud Penalty Applied!',
+        `Sender lost ${formatINR(fees.securityDeposit)} deposit. Receiver refunded ${formatINR(fees.receiverPayable)} + ${formatINR(fees.receiverCompensation)} fraud commission!`,
+        'warning'
+      );
+    }
+
+    function handleResetDemo() {
+      state.deals = JSON.parse(JSON.stringify(DEFAULT_DEALS));
+      state.selectedDealId = null;
+      saveState();
+      render();
+      showToast('Demo Reset', 'Sample deals restored.', 'info');
+    }
+
+    // --- UI Helpers ---
+    function getStatusBadge(status) {
+      const map = {
+        AWAITING_PAYMENT: { text: '1. Awaiting Receiver Payment', cls: 'bg-amber-100 text-amber-800 border-amber-200' },
+        ESCROW_LOCKED: { text: '2. Escrow Locked • Sender OTP Pending', cls: 'bg-indigo-100 text-indigo-800 border-indigo-200' },
+        IN_TRANSIT: { text: '3. In Transit • Receiver OTP Pending', cls: 'bg-sky-100 text-sky-800 border-sky-200' },
+        COMPLETED: { text: '4. Both Verified • Payout Released', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+        FRAUD_PENALTY: { text: '⚠ Fraud Penalty • Receiver Compensated', cls: 'bg-rose-100 text-rose-800 border-rose-200' }
+      };
+      const item = map[status] || map.AWAITING_PAYMENT;
+      return `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold border ${item.cls}">${item.text}</span>`;
+    }
+
+    function getEffectiveRole(deal) {
+      if (state.simulatorRole === 'SENDER') return 'SENDER';
+      if (state.simulatorRole === 'RECEIVER') return 'RECEIVER';
+      if (deal.senderMobile === state.userMobile) return 'SENDER';
+      if (deal.receiverMobile === state.userMobile) return 'RECEIVER';
+      return 'BOTH_DEMO';
+    }
+
+    // --- Render Views ---
+    function renderLoginView() {
+      return `
+        <div class="flex-1 flex items-center justify-center p-4 bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900">
+          <div class="w-full max-w-md bg-white rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
+            <div class="bg-indigo-600 px-6 py-6 text-white">
+              <div class="flex items-center gap-2.5">
+                <div class="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center">
+                  <i data-lucide="shield-check" class="w-6 h-6 text-white"></i>
+                </div>
+                <div>
+                  <h1 class="text-xl font-bold tracking-tight">SafeDeal Escrow</h1>
+                  <p class="text-xs text-indigo-100">Dual-OTP Secure Send &amp; Receive</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="p-6">
+              ${state.loginStep === 'PHONE' ? `
+                <h2 class="text-lg font-bold text-slate-900">Login with Mobile Number</h2>
+                <p class="text-sm text-slate-500 mt-1">Verify your number with a 6-digit OTP to start sending or receiving safely.</p>
+                <form onsubmit="handleSendLoginOtp(event)" class="mt-5 space-y-4">
+                  <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">Mobile Number</label>
+                    <div class="flex rounded-xl border border-slate-300 focus-within:border-indigo-600 focus-within:ring-2 focus-within:ring-indigo-100 overflow-hidden bg-slate-50">
+                      <span class="px-3.5 py-3 text-sm font-semibold text-slate-600 bg-slate-100 border-r border-slate-300">+91</span>
+                      <input id="login-phone" type="tel" maxlength="10" placeholder="9876543210" value="9876543210"
+                        class="w-full px-3.5 py-3 text-sm font-medium bg-transparent outline-none" required />
+                    </div>
+                  </div>
+                  <button type="submit"
+                    class="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm shadow-sm transition flex items-center justify-center gap-2">
+                    <span>Send OTP</span>
+                    <i data-lucide="arrow-right" class="w-4 h-4"></i>
+                  </button>
+                </form>
+              ` : `
+                <div class="flex items-center justify-between">
+                  <h2 class="text-lg font-bold text-slate-900">Verify Mobile OTP</h2>
+                  <button type="button" onclick="state.loginStep='PHONE'; render();" class="text-xs font-semibold text-indigo-600 hover:underline">Change</button>
+                </div>
+                <p class="text-sm text-slate-500 mt-1">Enter the 6-digit OTP sent to <span class="font-semibold text-slate-800">+91 ${state.pendingLoginMobile}</span>.</p>
+                <div class="mt-3 rounded-xl bg-indigo-50 border border-indigo-200 px-3.5 py-2.5 text-xs text-indigo-800 flex items-center justify-between">
+                  <span>Demo OTP: <strong class="font-mono text-sm">${state.pendingLoginOtp}</strong></span>
+                  <button type="button" onclick="document.getElementById('login-otp').value='${state.pendingLoginOtp}'" class="font-semibold underline">Auto-fill</button>
+                </div>
+                <form onsubmit="handleVerifyLoginOtp(event)" class="mt-4 space-y-4">
+                  <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">6-Digit OTP</label>
+                    <input id="login-otp" type="text" maxlength="6" placeholder="••••••"
+                      class="otp-input w-full px-4 py-3 text-center text-lg font-bold rounded-xl border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 outline-none bg-slate-50" required />
+                  </div>
+                  <button type="submit"
+                    class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm shadow-sm transition">
+                    Verify &amp; Login
+                  </button>
+                  <button type="button" onclick="handleResendLoginOtp()"
+                    class="w-full py-2 text-xs font-semibold text-slate-500 hover:text-indigo-600">
+                    Resend OTP
+                  </button>
+                </form>
+              `}
+
+              <div class="mt-6 pt-5 border-t border-slate-100 grid grid-cols-3 gap-2 text-center text-[11px] text-slate-500">
+                <div class="p-2 rounded-lg bg-slate-50">
+                  <div class="font-semibold text-slate-700">1. Upfront Pay</div>
+                  <div>Held in Escrow</div>
+                </div>
+                <div class="p-2 rounded-lg bg-slate-50">
+                  <div class="font-semibold text-slate-700">2. Dual OTP</div>
+                  <div>Sender + Receiver</div>
+                </div>
+                <div class="p-2 rounded-lg bg-slate-50">
+                  <div class="font-semibold text-slate-700">3. Safe Release</div>
+                  <div>Amount-based Fee</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderDealDetail(deal) {
+      const fees = calculateFees(deal.amount);
+      const role = getEffectiveRole(deal);
+      const canActAsReceiver = role === 'RECEIVER' || role === 'BOTH_DEMO';
+      const canActAsSender = role === 'SENDER' || role === 'BOTH_DEMO';
+
+      const step1Done = deal.status !== 'AWAITING_PAYMENT';
+      const step2Done = deal.senderOtpVerified;
+      const step3Done = deal.receiverOtpVerified;
+
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="state.selectedDealId=null; render();" class="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600">
+                  <i data-lucide="arrow-left" class="w-4 h-4"></i>
+                </button>
+                <span class="text-xs font-mono font-semibold text-slate-400">${deal.id}</span>
+                ${getStatusBadge(deal.status)}
+              </div>
+              <h2 class="text-lg font-bold text-slate-900 mt-1.5">${escapeHTML(deal.title)}</h2>
+            </div>
+            <div class="text-right">
+              <div class="text-xs text-slate-500">Deal Amount</div>
+              <div class="text-2xl font-extrabold text-slate-900">${formatINR(deal.amount)}</div>
+            </div>
+          </div>
+
+          <!-- Parties & Fee Breakdown -->
+          <div class="p-4 sm:p-5 bg-slate-50 border-b border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+            <div class="bg-white p-3 rounded-xl border border-slate-200">
+              <div class="text-xs text-slate-500 font-medium">Sender (Sends Item)</div>
+              <div class="font-semibold text-slate-800 mt-0.5">+91 ${deal.senderMobile}</div>
+              <div class="text-xs text-indigo-700 mt-1">Security Deposit: <strong>${formatINR(fees.securityDeposit)}</strong> (${deal.senderDepositPaid ? 'Locked' : 'Pending'})</div>
+              <div class="text-xs text-rose-600">Sender Fee (${fees.rateLabel}): -${formatINR(fees.senderFee)}</div>
+              <div class="text-xs font-semibold text-emerald-700">On Success: ${formatINR(fees.senderReceivable + fees.securityDeposit)}</div>
+            </div>
+            <div class="bg-white p-3 rounded-xl border border-slate-200">
+              <div class="text-xs text-slate-500 font-medium">Receiver (Pays Upfront)</div>
+              <div class="font-semibold text-slate-800 mt-0.5">+91 ${deal.receiverMobile}</div>
+              <div class="text-xs text-amber-700 mt-1">Receiver Fee (${fees.rateLabel}): +${formatINR(fees.receiverFee)}</div>
+              <div class="text-xs font-semibold text-slate-800">Total Paid: ${formatINR(fees.receiverPayable)}</div>
+              <div class="text-xs text-emerald-700 mt-0.5">Fraud Bonus (70%): +${formatINR(fees.receiverCompensation)}</div>
+            </div>
+            <div class="bg-indigo-50 p-3 rounded-xl border border-indigo-200">
+              <div class="text-xs text-indigo-700 font-medium">SafeDeal Escrow Vault</div>
+              <div class="font-bold text-indigo-950 text-base mt-0.5">
+                ${deal.status === 'AWAITING_PAYMENT' ? '₹0 (Unpaid)' : (deal.status === 'COMPLETED' || deal.status === 'FRAUD_PENALTY') ? 'Settled' : formatINR(fees.receiverPayable + (deal.senderDepositPaid ? fees.securityDeposit : 0)) + ' Locked'}
+              </div>
+              <div class="text-xs text-indigo-700 mt-1">Platform Commission: <strong>${formatINR(deal.status === 'FRAUD_PENALTY' ? fees.platformPenaltyShare : fees.totalFee)}</strong></div>
+            </div>
+          </div>
+
+          <!-- 3-Step Verification Flow -->
+          <div class="p-4 sm:p-5 space-y-4">
+            <!-- Step 1: Receiver Payment -->
+            <div class="rounded-xl border p-4 ${step1Done ? 'bg-emerald-50/50 border-emerald-200' : 'bg-amber-50/50 border-amber-200'}">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <div class="text-xs font-bold uppercase tracking-wider ${step1Done ? 'text-emerald-700' : 'text-amber-700'}">
+                    Step 1 • Receiver Upfront Payment
+                  </div>
+                  <p class="text-sm text-slate-700 mt-1">
+                    Receiver pays <strong>${formatINR(fees.receiverPayable)}</strong> (${formatINR(deal.amount)} + ${formatINR(fees.receiverFee)} fee). Money stays safely locked in Escrow.
+                  </p>
+                </div>
+                ${step1Done ? `<span class="text-emerald-600 font-bold text-xs whitespace-nowrap">✓ Paid &amp; Locked</span>` : ''}
+              </div>
+              ${!step1Done ? `
+                <div class="mt-3">
+                  ${canActAsReceiver ? `
+                    <button type="button" onclick="handleReceiverPayEscrow('${deal.id}')"
+                      class="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold shadow-sm transition">
+                      Pay ${formatINR(fees.receiverPayable)} into SafeDeal Escrow
+                    </button>
+                  ` : `<div class="text-xs text-slate-500 italic">Switch simulator role to Receiver (or Both) at the top to test payment.</div>`}
+                </div>
+              ` : ''}
+            </div>
+
+            <!-- Step 2: Sender Security Deposit & Dispatch OTP -->
+            <div class="rounded-xl border p-4 ${step2Done ? 'bg-emerald-50/50 border-emerald-200' : step1Done && deal.status !== 'FRAUD_PENALTY' ? 'bg-indigo-50/50 border-indigo-200' : 'bg-slate-50 border-slate-200 opacity-60'}">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <div class="text-xs font-bold uppercase tracking-wider ${step2Done ? 'text-emerald-700' : 'text-indigo-700'}">
+                    Step 2 • Sender Security Deposit (Min ₹500) &amp; Dispatch OTP
+                  </div>
+                  <p class="text-sm text-slate-700 mt-1">
+                    Sender must lock <strong>${formatINR(fees.securityDeposit)}</strong> security deposit (refunded on honest delivery, forfeited as penalty if fraud occurs), then verify Dispatch OTP.
+                  </p>
+                </div>
+                ${step2Done ? `<span class="text-emerald-600 font-bold text-xs whitespace-nowrap">✓ Deposit + OTP Verified</span>` : ''}
+              </div>
+
+              ${step1Done && !step2Done && deal.status !== 'FRAUD_PENALTY' ? `
+                <div class="mt-3 space-y-2.5">
+                  ${canActAsSender ? `
+                    ${!deal.senderDepositPaid ? `
+                      <button type="button" onclick="handleSenderPayDeposit('${deal.id}')"
+                        class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm transition">
+                        Pay ${formatINR(fees.securityDeposit)} Security Deposit to Escrow
+                      </button>
+                    ` : `
+                      <div class="text-xs font-semibold text-emerald-700 mb-1">✓ ${formatINR(fees.securityDeposit)} Security Deposit Locked in Escrow</div>
+                      <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" onclick="handleSendSenderOtp('${deal.id}')"
+                          class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition">
+                          ${deal.senderOtp ? 'Resend Sender OTP' : 'Send OTP to Sender'}
+                        </button>
+                        ${deal.senderOtp ? `
+                          <span class="text-xs bg-white border border-indigo-200 px-2.5 py-1.5 rounded-lg text-indigo-800">
+                            Demo Sender OTP: <strong class="font-mono">${deal.senderOtp}</strong>
+                          </span>
+                        ` : ''}
+                      </div>
+                      ${deal.senderOtp ? `
+                        <div class="flex items-center gap-2 max-w-xs">
+                          <input id="sender-otp-${deal.id}" type="text" maxlength="6" placeholder="Enter Sender OTP"
+                            class="otp-input flex-1 px-3 py-2 text-sm font-bold rounded-xl border border-slate-300 bg-white outline-none focus:border-indigo-600" />
+                          <button type="button" onclick="handleVerifySenderOtp('${deal.id}')"
+                            class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                            Verify
+                          </button>
+                        </div>
+                      ` : ''}
+                    `}
+                  ` : `<div class="text-xs text-slate-500 italic">Switch simulator role to Sender (or Both) at the top to test Deposit &amp; Sender OTP.</div>`}
+                </div>
+              ` : ''}
+            </div>
+
+            <!-- Step 3: Receiver Delivery OTP -->
+            <div class="rounded-xl border p-4 ${step3Done ? 'bg-emerald-50/50 border-emerald-200' : step2Done ? 'bg-sky-50/50 border-sky-200' : 'bg-slate-50 border-slate-200 opacity-60'}">
+              <div class="flex items-start justify-between gap-3">
+                <div>
+                  <div class="text-xs font-bold uppercase tracking-wider ${step3Done ? 'text-emerald-700' : 'text-sky-700'}">
+                    Step 3 • Receiver Delivery OTP Verification
+                  </div>
+                  <p class="text-sm text-slate-700 mt-1">
+                    Once Receiver gets the item, Receiver enters their Delivery OTP to confirm completion &amp; release Escrow payout.
+                  </p>
+                </div>
+                ${step3Done ? `<span class="text-emerald-600 font-bold text-xs whitespace-nowrap">✓ Receiver Verified</span>` : ''}
+              </div>
+
+              ${step2Done && !step3Done && deal.status !== 'FRAUD_PENALTY' ? `
+                <div class="mt-3 space-y-2.5">
+                  ${canActAsReceiver ? `
+                    <div class="flex flex-wrap items-center gap-2">
+                      <button type="button" onclick="handleSendReceiverOtp('${deal.id}')"
+                        class="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition">
+                        ${deal.receiverOtp ? 'Resend Delivery OTP' : 'Generate Delivery OTP'}
+                      </button>
+                      ${deal.receiverOtp ? `
+                        <span class="text-xs bg-white border border-sky-200 px-2.5 py-1.5 rounded-lg text-sky-800">
+                          Demo Receiver OTP: <strong class="font-mono">${deal.receiverOtp}</strong>
+                        </span>
+                      ` : ''}
+                    </div>
+                    ${deal.receiverOtp ? `
+                      <div class="flex items-center gap-2 max-w-xs">
+                        <input id="receiver-otp-${deal.id}" type="text" maxlength="6" placeholder="Enter Delivery OTP"
+                          class="otp-input flex-1 px-3 py-2 text-sm font-bold rounded-xl border border-slate-300 bg-white outline-none focus:border-sky-600" />
+                        <button type="button" onclick="handleVerifyReceiverOtp('${deal.id}')"
+                          class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                          Confirm &amp; Release
+                        </button>
+                      </div>
+                    ` : ''}
+                  ` : `<div class="text-xs text-slate-500 italic">Switch simulator role to Receiver (or Both) at the top to test Delivery OTP.</div>`}
+                </div>
+              ` : ''}
+            </div>
+
+            ${(deal.senderDepositPaid && (deal.status === 'ESCROW_LOCKED' || deal.status === 'IN_TRANSIT') && canActAsReceiver) ? `
+              <div class="rounded-xl border border-rose-200 bg-rose-50/70 p-4 space-y-2.5">
+                <div class="text-xs font-bold uppercase tracking-wider text-rose-700">
+                  Fraud Protection • Report Sender Fraud
+                </div>
+                <p class="text-xs text-slate-700">
+                  If Sender fails to send or sends a fake/wrong item, report fraud to forfeit Sender's <strong>${formatINR(fees.securityDeposit)}</strong> deposit. Receiver gets full refund + <strong>${formatINR(fees.receiverCompensation)} (70%)</strong> fraud compensation!
+                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <select id="fraud-reason-${deal.id}" class="px-3 py-2 text-xs rounded-xl border border-rose-200 bg-white text-slate-700 outline-none">
+                    <option value="Wrong / Fake Item Received">Wrong / Fake Item Received</option>
+                    <option value="Sender Failed to Dispatch">Sender Failed to Dispatch</option>
+                    <option value="Damaged / Empty Parcel">Damaged / Empty Parcel</option>
+                  </select>
+                  <button type="button" onclick="handleReportFraud('${deal.id}')"
+                    class="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm transition">
+                    Report Fraud &amp; Claim ${formatINR(fees.receiverCompensation)} Bonus
+                  </button>
+                </div>
+              </div>
+            ` : ''}
+
+            ${deal.status === 'COMPLETED' ? `
+              <div class="rounded-xl bg-emerald-600 text-white p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div class="font-bold text-sm">Transaction Completed &amp; Settled</div>
+                  <div class="text-xs text-emerald-100 mt-0.5">
+                    Sender received ${formatINR(fees.senderReceivable)} + ${formatINR(fees.securityDeposit)} deposit refund • Platform fee: ${formatINR(fees.totalFee)}
+                  </div>
+                </div>
+                <span class="px-3 py-1 rounded-full bg-white/20 text-xs font-bold">Dual OTP Verified</span>
+              </div>
+            ` : ''}
+
+            ${deal.status === 'FRAUD_PENALTY' ? `
+              <div class="rounded-xl bg-rose-700 text-white p-4 space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="font-bold text-sm">Fraud Confirmed — Sender Penalized</div>
+                  <span class="px-2.5 py-0.5 rounded-full bg-white/20 text-[11px] font-bold">${escapeHTML(deal.fraudReason)}</span>
+                </div>
+                <div class="text-xs text-rose-100">
+                  Receiver refunded ${formatINR(fees.receiverPayable)} + <strong>${formatINR(fees.receiverCompensation)}</strong> compensation from Sender's ${formatINR(fees.securityDeposit)} deposit. Platform dispute fee: ${formatINR(fees.platformPenaltyShare)}.
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderDealsTab() {
+      if (state.selectedDealId) {
+        const deal = state.deals.find(d => d.id === state.selectedDealId);
+        if (deal) return renderDealDetail(deal);
+      }
+
+      return `
+        <div class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-lg font-bold text-slate-900">Active &amp; Recent Deals</h2>
+              <p class="text-xs text-slate-500">Tap any deal to test Receiver Payment, Sender OTP, and Receiver Delivery OTP.</p>
+            </div>
+            <button type="button" onclick="state.activeTab='new'; render();"
+              class="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm">
+              <i data-lucide="plus" class="w-4 h-4"></i>
+              <span>New Deal</span>
+            </button>
+          </div>
+
+          <div class="grid gap-3">
+            ${state.deals.map(deal => {
+              const fees = calculateFees(deal.amount);
+              return `
+                <div onclick="state.selectedDealId='${deal.id}'; render();"
+                  class="cursor-pointer bg-white hover:border-indigo-300 transition rounded-2xl border border-slate-200 p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div class="space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-xs font-mono font-semibold text-slate-400">${deal.id}</span>
+                      ${getStatusBadge(deal.status)}
+                    </div>
+                    <h3 class="font-bold text-slate-900">${escapeHTML(deal.title)}</h3>
+                    <div class="text-xs text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
+                      <span>Sender: <strong>+91 ${deal.senderMobile}</strong></span>
+                      <span>Receiver: <strong>+91 ${deal.receiverMobile}</strong></span>
+                      <span>Fee (${fees.rateLabel} each): <strong>${formatINR(fees.totalFee)}</strong></span>
+                    </div>
+                  </div>
+                  <div class="flex sm:flex-col items-center sm:items-end justify-between border-t sm:border-t-0 pt-2.5 sm:pt-0 border-slate-100">
+                    <div class="text-lg font-extrabold text-slate-900">${formatINR(deal.amount)}</div>
+                    <span class="text-xs font-semibold text-indigo-600 flex items-center gap-1 mt-0.5">
+                      Open Flow <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
+                    </span>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function updateNewDealPreview() {
+      const amtEl = document.getElementById('deal-amount');
+      const depEl = document.getElementById('deal-deposit');
+      const previewEl = document.getElementById('fee-preview-box');
+      if (!amtEl || !previewEl) return;
+      state.newDealForm.amount = amtEl.value;
+      if (depEl) state.newDealForm.securityDeposit = depEl.value;
+      const fees = calculateFees(amtEl.value, depEl ? depEl.value : 500);
+      previewEl.innerHTML = `
+        <div class="flex justify-between text-xs text-slate-600">
+          <span>Fee Tier (depends on amount)</span>
+          <span class="font-bold text-indigo-700">${fees.rateLabel} per side</span>
+        </div>
+        <div class="flex justify-between text-xs text-slate-600">
+          <span>Sender Security Deposit (min ₹500)</span>
+          <span class="font-semibold text-indigo-700">${formatINR(fees.securityDeposit)} (Refundable)</span>
+        </div>
+        <div class="flex justify-between text-xs text-slate-600">
+          <span>If Sender Frauds → Receiver Commission (70%)</span>
+          <span class="font-semibold text-rose-600">+${formatINR(fees.receiverCompensation)}</span>
+        </div>
+        <div class="border-t border-indigo-200 pt-2 mt-2 flex justify-between text-sm font-bold text-slate-900">
+          <span>Receiver Pays to Escrow</span>
+          <span>${formatINR(fees.receiverPayable)}</span>
+        </div>
+        <div class="flex justify-between text-sm font-bold text-emerald-700">
+          <span>Sender Gets on Completion (incl. Deposit)</span>
+          <span>${formatINR(fees.senderReceivable + fees.securityDeposit)}</span>
+        </div>
+      `;
+    }
+
+    function renderNewDealTab() {
+      const fees = calculateFees(state.newDealForm.amount, state.newDealForm.securityDeposit);
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 max-w-xl mx-auto">
+          <h2 class="text-lg font-bold text-slate-900">Create New Escrow Deal</h2>
+          <p class="text-xs text-slate-500 mt-0.5">Fees are automatically calculated based on deal amount for both Sender and Receiver.</p>
+
+          <form onsubmit="handleCreateDeal(event)" class="mt-4 space-y-4">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Your Role in this Deal</label>
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" onclick="syncNewDealRoleDefaults('SENDER'); render();"
+                  class="py-2.5 px-3 rounded-xl border text-xs font-bold transition ${state.newDealForm.myRole === 'SENDER' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-700 border-slate-200'}">
+                  I am Sender
+                </button>
+                <button type="button" onclick="syncNewDealRoleDefaults('RECEIVER'); render();"
+                  class="py-2.5 px-3 rounded-xl border text-xs font-bold transition ${state.newDealForm.myRole === 'RECEIVER' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-700 border-slate-200'}">
+                  I am Receiver
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Item / Service Name</label>
+              <input id="deal-title" type="text" placeholder="e.g. MacBook Air M2 or Freelance Website"
+                value="${escapeHTML(state.newDealForm.title)}"
+                oninput="state.newDealForm.title=this.value"
+                class="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 focus:border-indigo-600 outline-none" required />
+            </div>
+
+            <!-- Sender Mobile + OTP Verification -->
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+              <div class="flex items-center justify-between">
+                <label class="text-xs font-semibold text-slate-700">Sender Mobile Number (+91)</label>
+                ${state.newDealForm.senderVerified ? `<span class="text-[11px] font-bold text-emerald-700">✓ OTP Verified</span>` : `<span class="text-[11px] font-semibold text-amber-600">OTP Required</span>`}
+              </div>
+              <div class="flex gap-2">
+                <input id="new-deal-sender-mobile" type="tel" maxlength="10" placeholder="9876543210"
+                  value="${escapeHTML(state.newDealForm.senderMobile)}"
+                  oninput="handleNewDealMobileInput('SENDER', this.value)"
+                  class="flex-1 px-3 py-2 text-sm rounded-xl border border-slate-300 bg-white focus:border-indigo-600 outline-none" required />
+                ${!state.newDealForm.senderVerified ? `
+                  <button type="button" onclick="handleSendPartyOtp('SENDER')"
+                    class="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold whitespace-nowrap">
+                    ${state.newDealForm.senderOtpSent ? 'Resend OTP' : 'Send OTP'}
+                  </button>
+                ` : ''}
+              </div>
+              ${state.newDealForm.senderOtpSent && !state.newDealForm.senderVerified ? `
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <input id="new-deal-sender-otp" type="text" maxlength="6" placeholder="Sender OTP"
+                    class="otp-input w-36 px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-300 bg-white outline-none" />
+                  <button type="button" onclick="handleVerifyPartyOtp('SENDER')"
+                    class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                    Verify Sender
+                  </button>
+                  <span class="text-[11px] text-indigo-700">Demo: <strong class="font-mono">${state.newDealForm.senderOtpSent}</strong></span>
+                </div>
+              ` : ''}
+            </div>
+
+            <!-- Receiver Mobile + OTP Verification -->
+            <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+              <div class="flex items-center justify-between">
+                <label class="text-xs font-semibold text-slate-700">Receiver Mobile Number (+91)</label>
+                ${state.newDealForm.receiverVerified ? `<span class="text-[11px] font-bold text-emerald-700">✓ OTP Verified</span>` : `<span class="text-[11px] font-semibold text-amber-600">OTP Required</span>`}
+              </div>
+              <div class="flex gap-2">
+                <input id="new-deal-receiver-mobile" type="tel" maxlength="10" placeholder="9123456789"
+                  value="${escapeHTML(state.newDealForm.receiverMobile)}"
+                  oninput="handleNewDealMobileInput('RECEIVER', this.value)"
+                  class="flex-1 px-3 py-2 text-sm rounded-xl border border-slate-300 bg-white focus:border-indigo-600 outline-none" required />
+                ${!state.newDealForm.receiverVerified ? `
+                  <button type="button" onclick="handleSendPartyOtp('RECEIVER')"
+                    class="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold whitespace-nowrap">
+                    ${state.newDealForm.receiverOtpSent ? 'Resend OTP' : 'Send OTP'}
+                  </button>
+                ` : ''}
+              </div>
+              ${state.newDealForm.receiverOtpSent && !state.newDealForm.receiverVerified ? `
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <input id="new-deal-receiver-otp" type="text" maxlength="6" placeholder="Receiver OTP"
+                    class="otp-input w-36 px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-300 bg-white outline-none" />
+                  <button type="button" onclick="handleVerifyPartyOtp('RECEIVER')"
+                    class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                    Verify Receiver
+                  </button>
+                  <span class="text-[11px] text-sky-700">Demo: <strong class="font-mono">${state.newDealForm.receiverOtpSent}</strong></span>
+                </div>
+              ` : ''}
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Deal Amount (₹)</label>
+              <input id="deal-amount" type="number" min="50" step="10" value="${escapeHTML(state.newDealForm.amount)}"
+                oninput="updateNewDealPreview()"
+                class="w-full px-3.5 py-2.5 text-sm font-bold rounded-xl border border-slate-300 focus:border-indigo-600 outline-none" required />
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Sender Security Deposit (Minimum ₹500)</label>
+              <input id="deal-deposit" type="number" min="500" step="50" value="${escapeHTML(state.newDealForm.securityDeposit)}"
+                oninput="updateNewDealPreview()"
+                class="w-full px-3.5 py-2.5 text-sm font-bold rounded-xl border border-slate-300 focus:border-indigo-600 outline-none" required />
+              <p class="text-[11px] text-slate-400 mt-1">Refunded 100% on honest delivery. Forfeited if Sender commits fraud (70% goes to Receiver).</p>
+            </div>
+
+            <div id="fee-preview-box" class="rounded-xl bg-indigo-50/70 border border-indigo-200 p-3.5 space-y-1.5">
+              <div class="flex justify-between text-xs text-slate-600">
+                <span>Fee Tier (depends on amount)</span>
+                <span class="font-bold text-indigo-700">${fees.rateLabel} per side</span>
+              </div>
+              <div class="flex justify-between text-xs text-slate-600">
+                <span>Sender Security Deposit (min ₹500)</span>
+                <span class="font-semibold text-indigo-700">${formatINR(fees.securityDeposit)} (Refundable)</span>
+              </div>
+              <div class="flex justify-between text-xs text-slate-600">
+                <span>If Sender Frauds → Receiver Commission (70%)</span>
+                <span class="font-semibold text-rose-600">+${formatINR(fees.receiverCompensation)}</span>
+              </div>
+              <div class="border-t border-indigo-200 pt-2 mt-2 flex justify-between text-sm font-bold text-slate-900">
+                <span>Receiver Pays to Escrow</span>
+                <span>${formatINR(fees.receiverPayable)}</span>
+              </div>
+              <div class="flex justify-between text-sm font-bold text-emerald-700">
+                <span>Sender Gets on Completion (incl. Deposit)</span>
+                <span>${formatINR(fees.senderReceivable + fees.securityDeposit)}</span>
+              </div>
+            </div>
+
+            <button type="submit"
+              class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm shadow-sm transition">
+              Create Escrow Deal
+            </button>
+          </form>
+        </div>
+      `;
+    }
+
+    function renderVaultTab() {
+      let heldInEscrow = 0;
+      let releasedToSenders = 0;
+      let totalFeesEarned = 0;
+      let fraudCompensationPaid = 0;
+
+      state.deals.forEach(d => {
+        const f = calculateFees(d.amount, d.securityDeposit);
+        if (d.status === 'ESCROW_LOCKED' || d.status === 'IN_TRANSIT') {
+          heldInEscrow += f.receiverPayable + (d.senderDepositPaid ? f.securityDeposit : 0);
+        } else if (d.status === 'COMPLETED') {
+          releasedToSenders += f.senderReceivable + f.securityDeposit;
+          totalFeesEarned += f.totalFee;
+        } else if (d.status === 'FRAUD_PENALTY') {
+          fraudCompensationPaid += f.receiverCompensation;
+          totalFeesEarned += f.platformPenaltyShare;
+        }
+      });
+
+      return `
+        <div class="space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+              <div class="text-xs font-semibold text-slate-500">Safely Held in Escrow</div>
+              <div class="text-2xl font-extrabold text-indigo-700 mt-1">${formatINR(heldInEscrow)}</div>
+              <div class="text-[11px] text-slate-400 mt-1">Locked until dual OTP verified</div>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+              <div class="text-xs font-semibold text-slate-500">Released to Senders</div>
+              <div class="text-2xl font-extrabold text-emerald-700 mt-1">${formatINR(releasedToSenders)}</div>
+              <div class="text-[11px] text-slate-400 mt-1">Completed deals payout</div>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+              <div class="text-xs font-semibold text-slate-500">Platform Revenue + Fraud Paid</div>
+              <div class="text-2xl font-extrabold text-slate-900 mt-1">${formatINR(totalFeesEarned)}</div>
+              <div class="text-[11px] text-rose-600 font-semibold mt-1">Receiver Fraud Bonus Paid: ${formatINR(fraudCompensationPaid)}</div>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
+            <h3 class="text-base font-bold text-slate-900">Amount-Based Fee Structure</h3>
+            <p class="text-xs text-slate-500 mt-0.5">Both Sender and Receiver pay a small protection fee based on transaction value:</p>
+            <div class="mt-3 overflow-x-auto">
+              <table class="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr class="border-b border-slate-200 text-slate-500">
+                    <th class="py-2 pr-3 font-semibold">Deal Amount</th>
+                    <th class="py-2 pr-3 font-semibold">Sender Fee</th>
+                    <th class="py-2 pr-3 font-semibold">Receiver Fee</th>
+                    <th class="py-2 font-semibold">Min Fee / Side</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-slate-700">
+                  <tr>
+                    <td class="py-2.5 pr-3 font-semibold">₹50 – ₹1,000</td>
+                    <td class="py-2.5 pr-3">1.5%</td>
+                    <td class="py-2.5 pr-3">1.5%</td>
+                    <td class="py-2.5">₹10</td>
+                  </tr>
+                  <tr>
+                    <td class="py-2.5 pr-3 font-semibold">₹1,001 – ₹10,000</td>
+                    <td class="py-2.5 pr-3">1.0%</td>
+                    <td class="py-2.5 pr-3">1.0%</td>
+                    <td class="py-2.5">₹15</td>
+                  </tr>
+                  <tr>
+                    <td class="py-2.5 pr-3 font-semibold">Above ₹10,000</td>
+                    <td class="py-2.5 pr-3">0.75%</td>
+                    <td class="py-2.5 pr-3">0.75%</td>
+                    <td class="py-2.5">—</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="mt-4 pt-3 border-t border-slate-100 flex justify-end">
+              <button type="button" onclick="handleResetDemo()" class="text-xs font-semibold text-slate-500 hover:text-indigo-600">
+                Reset Sample Deals
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAppShell() {
+      return `
+        <!-- Top Header -->
+        <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+          <div class="max-w-4xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <div class="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white">
+                <i data-lucide="shield-check" class="w-5 h-5"></i>
+              </div>
+              <div>
+                <div class="text-sm font-bold text-slate-900 leading-tight">SafeDeal Escrow</div>
+                <div class="text-[11px] text-emerald-700 font-semibold flex items-center gap-1">
+                  <span>✓ +91 ${state.userMobile}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <div class="flex items-center bg-slate-100 rounded-lg p-0.5 text-[11px] font-semibold">
+                <span class="px-2 text-slate-500 hidden sm:inline">Test As:</span>
+                <button type="button" onclick="state.simulatorRole='AUTO'; render();"
+                  class="px-2 py-1 rounded-md ${state.simulatorRole === 'AUTO' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'}">Both</button>
+                <button type="button" onclick="state.simulatorRole='SENDER'; render();"
+                  class="px-2 py-1 rounded-md ${state.simulatorRole === 'SENDER' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'}">Sender</button>
+                <button type="button" onclick="state.simulatorRole='RECEIVER'; render();"
+                  class="px-2 py-1 rounded-md ${state.simulatorRole === 'RECEIVER' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'}">Receiver</button>
+              </div>
+              <button type="button" onclick="handleLogout()" title="Logout"
+                class="p-2 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600">
+                <i data-lucide="log-out" class="w-4 h-4"></i>
+              </button>
+            </div>
+          </div>
+
+          <!-- Nav Tabs -->
+          <div class="max-w-4xl mx-auto px-4 flex gap-5 text-xs font-bold border-t border-slate-100">
+            <button type="button" onclick="state.activeTab='deals'; state.selectedDealId=null; render();"
+              class="py-2.5 border-b-2 transition ${state.activeTab === 'deals' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+              Deals (${state.deals.length})
+            </button>
+            <button type="button" onclick="state.activeTab='new'; render();"
+              class="py-2.5 border-b-2 transition ${state.activeTab === 'new' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+              + New Deal
+            </button>
+            <button type="button" onclick="state.activeTab='vault'; render();"
+              class="py-2.5 border-b-2 transition ${state.activeTab === 'vault' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-800'}">
+              Escrow Vault &amp; Fees
+            </button>
+          </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="flex-1 max-w-4xl w-full mx-auto p-4 pb-10">
+          ${state.activeTab === 'deals' ? renderDealsTab() : state.activeTab === 'new' ? renderNewDealTab() : renderVaultTab()}
+        </main>
+      `;
+    }
+
+    function render() {
+      const root = document.getElementById('app');
+      if (!root) return;
+      root.innerHTML = state.isAuthenticated ? renderAppShell() : renderLoginView();
+      if (window.lucide && typeof window.lucide.createIcons === 'function') {
+        window.lucide.createIcons();
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded', render);
+  </script>
+</body>
+</html>
