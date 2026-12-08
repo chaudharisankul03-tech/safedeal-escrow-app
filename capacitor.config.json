@@ -1,0 +1,6 @@
+{
+  "appId": "com.safedeal.escrow",
+  "appName": "SafeDeal Escrow",
+  "webDir": "www",
+  "bundledWebRuntime": false
+}
