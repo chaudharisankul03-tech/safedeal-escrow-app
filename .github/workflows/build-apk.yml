@@ -19,6 +19,7 @@ jobs:
       - name: Install dependencies & Add Android
         run: |
           npm install
+          cp -f index.html www/index.html
           npx cap add android
           npx cap sync android
       - name: Build Debug APK
